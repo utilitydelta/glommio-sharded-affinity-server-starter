@@ -368,7 +368,7 @@ checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
 [[package]]
 name = "glommio"
 version = "0.9.0"
-source = "git+https://github.com/utilitydelta/glommio?branch=tcp-into-raw-fd-support#26082723c788adbd4b0b656212515a4c339d07a9"
+source = "git+https://github.com/utilitydelta/glommio?branch=tcp-into-raw-fd-accepted-stream#af11ad6e6d673426b5cda6ff004903800e99dd2a"
 dependencies = [
  "ahash",
  "backtrace",

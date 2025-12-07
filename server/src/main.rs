@@ -1,5 +1,5 @@
 use core::fmt;
-use std::{cell::RefCell, num::NonZeroUsize, os::fd::{IntoRawFd, FromRawFd}, rc::Rc, vec};
+use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, vec};
 
 use glommio::{channels::channel_mesh::{Full, MeshBuilder, Senders}, enclose, net::TcpListener, spawn_local, CpuSet, LocalExecutorPoolBuilder, PoolPlacement};
 use futures_lite::AsyncReadExt;
@@ -8,13 +8,13 @@ use log::{debug, error, info};
 use lru::LruCache;
 
 struct Msg {
-    fd: i32,
+    accepted_tcp_stream: glommio::net::AcceptedTcpStream,
     value: u64,
 }
 
 impl fmt::Display for Msg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Msg(fd: {}, value: {})", self.fd, self.value)
+        write!(f, "Msg(value: {})", self.value)
     }
 }
 
@@ -44,7 +44,7 @@ fn compute_fibonacci(n: u64) -> u64 {
 
 fn main() {
     env_logger::Builder::from_default_env()
-        .filter_level(log::LevelFilter::Info) // Set default level
+        .filter_level(log::LevelFilter::Debug) // Set default level
         .init();
     
     info!("Hello, world! Starting sharded TCP server using Glommio...");
@@ -101,20 +101,20 @@ fn main() {
                 while let Some(msg) = stream.recv().await {
                     debug!("Shard {shard_id} received message from {src_shard} with value: {msg}");
 
-                    // Reconstruct TcpStream from raw fd
-                    // Ensure to use a glommio TcpStream
-                    // We can do this because the sender has forgotten the fd keeping it open
-                    let mut tcp_stream = unsafe { glommio::net::TcpStream::from_raw_fd(msg.fd) };
+                    let mut tcp_stream = msg.accepted_tcp_stream.bind_to_executor();
 
                     // Other shard has accepted and already read the request data.
                     // So we can process it immediately and write the response back
                     let response = process_synchronously_on_shard(shard_id, msg.value, &cache_clone);
                     write_to_tcp_stream(response, &mut tcp_stream).await;
 
+                    // Convert back to AcceptedTcpStream for potential re-forwarding
+                    let accepted = tcp_stream.into_accepted();
+
                     // Continue on the tcp connection to read more data from the client
                     // Note that we might still have to forward it on to the right shard again
                     // We need to clone sender again here as inside is a spawn local
-                    process_tcp_stream(shard_id, nbr_shards, tcp_stream, sender_clone.clone(), cache_clone.clone()).await;
+                    process_tcp_stream(shard_id, nbr_shards, accepted, sender_clone.clone(), cache_clone.clone()).await;
                 }
             }).detach();
         }
@@ -127,7 +127,7 @@ fn main() {
         // An infinite loop to accept incoming TCP connections
         // Essentially a fire + forget model where each connection is handled in its own task
         loop {
-            match listener.accept().await {
+            match listener.shared_accept().await {
                 Ok(tcp_stream) => {
                     match tcp_stream.peer_addr() {
                         Ok(addr) => debug!("Shard {shard_id} accepted connection from {addr}"),
@@ -152,13 +152,15 @@ fn main() {
 async fn process_tcp_stream(
     shard_id: usize, 
     nbr_shards: usize, 
-    mut tcp_stream: glommio::net::TcpStream, 
+    accepted_tcp_stream: glommio::net::AcceptedTcpStream, 
     sender: Rc<RefCell<Senders<Msg>>>,
     fib_cache: Rc<RefCell<LruCache<u64, u64>>>) {
     // It's critical to spawn local here as this allows accepting of new connections
     // It also allows processing messages sent from other shards 
     // Both of these can happen with spawn local while still listening to an open TCP connection    
     spawn_local(async move {
+        let mut tcp_stream = accepted_tcp_stream.bind_to_executor();
+
         loop {
             let number_input = match read_from_tcp_stream(shard_id, &mut tcp_stream).await {
                 Some(num) => num,
@@ -170,31 +172,33 @@ async fn process_tcp_stream(
             let idx = (number_input as usize) % nbr_shards;
 
             if idx != shard_id {
+                // Convert back to AcceptedTcpStream - this cleans up glommio state
+                // but keeps the fd open
+                let accepted_tcp_stream = tcp_stream.into_accepted();
+
                 // Leave the TCP connection from the client open
                 // This effectively transfers the connection to another shard
-                let fd = tcp_stream.into_raw_fd();
-                let msg = Msg { value: number_input, fd};
+                let msg = Msg { value: number_input, accepted_tcp_stream};
                 
                 // Try to send the message to the target shard
                 match sender.borrow().try_send_to(idx, msg) {
                     Ok(()) => {
                         break;
                     }
-                    Err(_) => {
+                    Err(e) => {
                         // Channel is full or other error occurred
                         error!("Shard {shard_id} failed to forward message to shard {idx}: channel full or unavailable. Closing connection.");
-                        
-                        // Reconstruct the stream to properly close it
-                        let mut tcp_stream = unsafe { glommio::net::TcpStream::from_raw_fd(fd) };
-                        
-                        // Write an error response to the client before closing
-                        let error_response = "Server is overwhelmed. Please try again later.\n";
-                        if let Err(e) = tcp_stream.write_all(error_response.as_bytes()).await {
-                            error!("Failed to write error response: {e}");
+                                        
+                        // Extract the Msg from the error to recover the tcp stream
+                        if let Some(msg) = e.into_inner() {
+                            let mut tcp_stream = msg.accepted_tcp_stream.bind_to_executor();
+                            
+                            let error_response = "Server is overwhelmed. Please try again later.\n";
+                            if let Err(e) = tcp_stream.write_all(error_response.as_bytes()).await {
+                                error!("Failed to write error response: {e}");
+                            }
                         }
-                        
-                        // The tcp_stream will be properly dropped here, closing the connection
-                        return;
+                        break;
                     }
                 }
             } else {
